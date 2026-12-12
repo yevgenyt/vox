@@ -3,6 +3,8 @@
 import logging
 import os
 import struct
+import wave
+import array
 import subprocess
 import tempfile
 import threading
@@ -264,6 +266,63 @@ def extract_segment(
     return segment_path
 
 
+def split_on_silence(audio_path: Path, min_gap: float = 3.0, min_total: float = 15.0) -> list[Path]:
+    """Split a long 16-bit PCM WAV at silent gaps into temp WAV chunks.
+
+    Parakeet drops everything after a long pause inside one clip (a 12 s gap
+    swallowed the following sentence), so each speech run is sent separately.
+    Returns [] when no split is needed or the file can't be parsed.
+    """
+    try:
+        with wave.open(str(audio_path), "rb") as w:
+            if w.getsampwidth() != 2 or w.getnchannels() != 1:
+                return []
+            rate, n = w.getframerate(), w.getnframes()
+            if n / rate < min_total:
+                return []
+            params = w.getparams()
+            samples = array.array("h")
+            samples.frombytes(w.readframes(n))
+    except (wave.Error, EOFError, OSError):
+        return []
+
+    win = rate // 50  # 20 ms
+    nwin = len(samples) // win
+    if nwin == 0:
+        return []
+    peaks = [max(abs(x) for x in samples[i * win:(i + 1) * win]) for i in range(nwin)]
+    thresh = max(300, int(0.02 * max(peaks)))
+    quiet = [p < thresh for p in peaks]
+
+    # Silent runs >= min_gap -> cut points at their middle
+    cuts, i = [], 0
+    while i < nwin:
+        if quiet[i]:
+            j = i
+            while j < nwin and quiet[j]:
+                j += 1
+            if (j - i) * win / rate >= min_gap and i > 0 and j < nwin:
+                cuts.append(((i + j) // 2) * win)
+            i = j
+        else:
+            i += 1
+    if not cuts:
+        return []
+
+    bounds = [0] + cuts + [len(samples)]
+    paths = []
+    for a, b in zip(bounds, bounds[1:]):
+        if all(quiet[a // win:b // win]):
+            continue  # pure silence
+        fd, name = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        paths.append(Path(name))
+        with wave.open(name, "wb") as out:
+            out.setparams(params)
+            out.writeframes(samples[a:b].tobytes())
+    return paths
+
+
 def transcribe(
     audio_path: str | Path,
     logger: logging.Logger = None,
@@ -365,11 +424,23 @@ def transcribe(
                 "-np",          # No prints (clean output)
             ]
 
-        if is_parakeet(model_name) and os.path.exists(PARAKEET_WORKER):
-            text = _parakeet_worker.transcribe(str(model_path), str(audio_path))
-            result = subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+        def run_one(path: Path):
+            if is_parakeet(model_name) and os.path.exists(PARAKEET_WORKER):
+                text = _parakeet_worker.transcribe(str(model_path), str(path))
+                return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+            c = [str(path) if a == str(audio_path) else a for a in cmd]
+            return subprocess.run(c, capture_output=True, text=True, timeout=600)
+
+        chunk_paths = split_on_silence(audio_path) if is_parakeet(model_name) else []
+        if chunk_paths:
+            files_to_cleanup.extend(chunk_paths)
+            logger.info(f"Split on silence into {len(chunk_paths)} chunks")
+            results = [run_one(cp) for cp in chunk_paths]
+            failed = next((r for r in results if r.returncode != 0), None)
+            joined = " ".join(r.stdout.strip() for r in results if r.stdout.strip())
+            result = failed or subprocess.CompletedProcess(cmd, 0, stdout=joined, stderr="")
         else:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            result = run_one(audio_path)
         duration_ms = int((time.time() - start_time) * 1000)
 
         if result.returncode != 0:
