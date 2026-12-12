@@ -266,7 +266,8 @@ def extract_segment(
     return segment_path
 
 
-def split_on_silence(audio_path: Path, min_gap: float = 3.0, min_total: float = 15.0) -> list[Path]:
+def split_on_silence(audio_path: Path, min_gap: float = 3.0, min_total: float = 15.0,
+                     max_total: float = 1800.0, max_chunks: int = 40) -> list[Path]:
     """Split a long 16-bit PCM WAV at silent gaps into temp WAV chunks.
 
     Parakeet drops everything after a long pause inside one clip (a 12 s gap
@@ -278,7 +279,7 @@ def split_on_silence(audio_path: Path, min_gap: float = 3.0, min_total: float = 
             if w.getsampwidth() != 2 or w.getnchannels() != 1:
                 return []
             rate, n = w.getframerate(), w.getnframes()
-            if n / rate < min_total:
+            if not min_total <= n / rate <= max_total:
                 return []
             params = w.getparams()
             samples = array.array("h")
@@ -306,7 +307,7 @@ def split_on_silence(audio_path: Path, min_gap: float = 3.0, min_total: float = 
             i = j
         else:
             i += 1
-    if not cuts:
+    if not cuts or len(cuts) >= max_chunks:
         return []
 
     bounds = [0] + cuts + [len(samples)]
